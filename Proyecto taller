@@ -1,0 +1,528 @@
+"""Pipeline completo de análisis de sentimiento - Taller II (cliente: Strata).
+
+Etapas:
+  1. Obtención del dataset (Trustpilot, Kaggle) y armado de la etiqueta
+  2. EDA (gráficos en figuras/)
+  3. Preprocesamiento (minúsculas, contracciones, stopwords sin negaciones, lemas)
+  4. Representaciones: BoW, TF-IDF unigrama, TF-IDF bigrama, embeddings GloVe
+  5. Entrenamiento + Grid Search de varios modelos por representación
+  6. Pipeline pre-entrenado de Hugging Face
+  7. Evaluación sobre el banco de oraciones adversariales
+  8. Guardado del mejor modelo clásico y de todas las métricas (resultados/)
+
+Uso:  python "Proyecto taller"
+"""
+import gzip
+import json
+import os
+import re
+import time
+import urllib.request
+from collections import Counter
+
+import joblib
+import kagglehub
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.feature_extraction.text import CountVectorizer, TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
+                             precision_score, recall_score)
+from sklearn.model_selection import GridSearchCV, train_test_split
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.neural_network import MLPClassifier
+from sklearn.pipeline import Pipeline
+
+import nltk
+from nltk.corpus import stopwords
+from nltk.stem import WordNetLemmatizer
+
+
+# ---------------------------------------------------------------------------
+# Preprocesamiento de texto (también lo usa la App)
+# ---------------------------------------------------------------------------
+for recurso in ("stopwords", "wordnet", "omw-1.4"):
+    nltk.download(recurso, quiet=True)
+
+# Palabras que NLTK considera stopwords pero que cargan sentimiento / negación
+PALABRAS_A_CONSERVAR = {
+    "no", "not", "nor", "never", "nothing", "nobody", "none", "neither",
+    "but", "against", "very", "too", "only", "few", "more", "most",
+}
+
+STOPWORDS = set(stopwords.words("english")) - PALABRAS_A_CONSERVAR
+
+# Contracciones irregulares primero, después la regla general "n't" -> " not"
+CONTRACCIONES = [
+    (r"\bwon'?t\b", "will not"),
+    (r"\bcan'?t\b", "can not"),
+    (r"\bshan'?t\b", "shall not"),
+    (r"\bain'?t\b", "is not"),
+    (r"n't\b", " not"),
+    (r"'re\b", " are"),
+    (r"'ve\b", " have"),
+    (r"'ll\b", " will"),
+    (r"'d\b", " would"),
+    (r"'m\b", " am"),
+]
+
+_lematizador = WordNetLemmatizer()
+
+
+def expandir_contracciones(texto: str) -> str:
+    texto = texto.replace("’", "'").replace("`", "'")
+    for patron, reemplazo in CONTRACCIONES:
+        texto = re.sub(patron, reemplazo, texto)
+    return texto
+
+
+def preprocesar_texto(texto) -> str:
+    """minúsculas -> contracciones -> sólo letras -> tokens -> stopwords -> lemas"""
+    if not isinstance(texto, str):
+        return ""
+    texto = expandir_contracciones(texto.lower())
+    texto = re.sub(r"[^a-z\s]", " ", texto)
+    tokens = texto.split()
+    tokens = [_lematizador.lemmatize(t) for t in tokens if t not in STOPWORDS and len(t) > 1]
+    return " ".join(tokens)
+
+
+# ---------------------------------------------------------------------------
+# Embeddings GloVe pre-entrenados (glove-wiki-gigaword-100)
+# ---------------------------------------------------------------------------
+URL_GLOVE = ("https://github.com/RaRe-Technologies/gensim-data/releases/download/"
+             "glove-wiki-gigaword-100/glove-wiki-gigaword-100.gz")
+
+
+class GloVe:
+    def __init__(self, palabras, vectores):
+        self.key_to_index = {p: i for i, p in enumerate(palabras)}
+        self.vectores = vectores
+        self.vector_size = vectores.shape[1]
+
+    def vector_documento(self, texto: str) -> np.ndarray:
+        """Representa una reseña como el promedio de los vectores de sus palabras."""
+        idx = [self.key_to_index[p] for p in texto.split() if p in self.key_to_index]
+        if not idx:
+            return np.zeros(self.vector_size, dtype=np.float32)
+        return self.vectores[idx].mean(axis=0)
+
+    def embeber(self, textos) -> np.ndarray:
+        return np.vstack([self.vector_documento(t) for t in textos])
+
+
+def cargar_glove(directorio: str) -> GloVe:
+    os.makedirs(directorio, exist_ok=True)
+    ruta_npz = os.path.join(directorio, "glove100.npz")
+    if os.path.exists(ruta_npz):
+        datos = np.load(ruta_npz, allow_pickle=False)
+        return GloVe(datos["palabras"].tolist(), datos["vectores"])
+
+    ruta_gz = os.path.join(directorio, "glove-wiki-gigaword-100.gz")
+    if not os.path.exists(ruta_gz):
+        print("Descargando GloVe (~130 MB)...")
+        urllib.request.urlretrieve(URL_GLOVE, ruta_gz)
+
+    palabras, vectores = [], []
+    with gzip.open(ruta_gz, "rt", encoding="utf-8") as f:
+        primera = f.readline().split()
+        if len(primera) != 2:  # sin encabezado "n_palabras dimension"
+            palabras.append(primera[0])
+            vectores.append(np.asarray(primera[1:], dtype=np.float32))
+        for linea in f:
+            partes = linea.rstrip().split(" ")
+            palabras.append(partes[0])
+            vectores.append(np.asarray(partes[1:], dtype=np.float32))
+    glove = GloVe(palabras, np.vstack(vectores))
+    np.savez(ruta_npz, palabras=np.array(palabras), vectores=glove.vectores)
+    return glove
+
+
+# ---------------------------------------------------------------------------
+# Configuración
+# ---------------------------------------------------------------------------
+RAIZ = os.path.dirname(os.path.abspath(__file__))
+DIR_DATA = os.path.join(RAIZ, "data")
+DIR_FIG = os.path.join(RAIZ, "figuras")
+DIR_RES = os.path.join(RAIZ, "resultados")
+DIR_MOD = os.path.join(RAIZ, "modelos")
+for d in (DIR_DATA, DIR_FIG, DIR_RES, DIR_MOD):
+    os.makedirs(d, exist_ok=True)
+
+SEMILLA = 42
+MUESTRA_HF_TEST = 2000  # el Transformer en CPU es lento: se evalúa sobre una muestra del test
+MODELO_HF = "distilbert-base-uncased-finetuned-sst-2-english"
+ETIQUETAS = ["Negativo", "Positivo"]
+
+sns.set_theme(style="whitegrid")
+
+
+def seccion(titulo):
+    print("\n" + "=" * 70 + f"\n{titulo}\n" + "=" * 70, flush=True)
+
+
+def metricas(y_true, y_pred):
+    return {
+        "accuracy": accuracy_score(y_true, y_pred),
+        "precision": precision_score(y_true, y_pred, zero_division=0),
+        "recall": recall_score(y_true, y_pred, zero_division=0),
+        "f1_macro": f1_score(y_true, y_pred, average="macro", zero_division=0),
+        "matriz_confusion": confusion_matrix(y_true, y_pred, labels=[0, 1]).tolist(),
+    }
+
+
+def guardar_fig(nombre):
+    plt.tight_layout()
+    plt.savefig(os.path.join(DIR_FIG, nombre), dpi=130)
+    plt.close()
+
+
+# ---------------------------------------------------------------------------
+# 1. Dataset
+# ---------------------------------------------------------------------------
+seccion("1. Obtención del dataset")
+ruta_cache = os.path.join(DIR_DATA, "reviews_preprocesadas.csv")
+if os.path.exists(ruta_cache):
+    df = pd.read_csv(ruta_cache)
+    df["clean_review"] = df["clean_review"].fillna("")
+    print("Usando dataset preprocesado en caché:", ruta_cache)
+    df_crudo = None
+else:
+    ruta = kagglehub.dataset_download("jerassy/trustpilot-reviews-123k")
+    csv = [f for f in os.listdir(ruta) if f.endswith(".csv")][0]
+    df_crudo = pd.read_csv(os.path.join(ruta, csv))
+    print("Columnas originales:", list(df_crudo.columns))
+    print("Reseñas originales:", len(df_crudo))
+
+    df = df_crudo.dropna(subset=["review", "stars"]).drop_duplicates(subset=["review"]).copy()
+    df["stars"] = df["stars"].astype(int)
+
+    # EDA sobre el dataset con las 5 clases antes de descartar las neutrales
+    fig, ax = plt.subplots(figsize=(6, 4))
+    sns.countplot(x="stars", data=df, ax=ax, color="#4C72B0")
+    ax.set_title("Distribución de estrellas (dataset original)")
+    ax.set_xlabel("Estrellas")
+    ax.set_ylabel("Cantidad de reseñas")
+    guardar_fig("eda_distribucion_estrellas.png")
+
+    # Etiqueta binaria: 1-2 estrellas negativo, 4-5 positivo, 3 se descarta (ambigua)
+    df = df[df["stars"] != 3].copy()
+    df["sentiment"] = (df["stars"] > 3).astype(int)
+
+    print("Preprocesando textos (puede tardar un par de minutos)...")
+    t0 = time.time()
+    df["clean_review"] = df["review"].apply(preprocesar_texto)
+    print(f"Preprocesamiento: {time.time() - t0:.0f}s")
+    df = df[df["clean_review"].str.len() > 0]
+    df = df[["review", "clean_review", "stars", "sentiment"]].reset_index(drop=True)
+    df.to_csv(ruta_cache, index=False)
+
+print("Reseñas finales:", len(df))
+print(df["sentiment"].value_counts().rename(index={0: "negativas", 1: "positivas"}))
+
+# ---------------------------------------------------------------------------
+# 2. EDA
+# ---------------------------------------------------------------------------
+seccion("2. Análisis exploratorio")
+fig, ax = plt.subplots(figsize=(5, 4))
+df["sentiment"].map({0: "Negativo", 1: "Positivo"}).value_counts().plot.bar(
+    ax=ax, color=["#55A868", "#C44E52"], rot=0)
+ax.set_title("Balance de clases (sin reseñas de 3 estrellas)")
+ax.set_ylabel("Cantidad de reseñas")
+guardar_fig("eda_balance_clases.png")
+
+df["largo_palabras"] = df["review"].str.split().str.len()
+fig, ax = plt.subplots(figsize=(7, 4))
+for clase, color in [(0, "#C44E52"), (1, "#55A868")]:
+    sns.histplot(df.loc[df["sentiment"] == clase, "largo_palabras"].clip(upper=300),
+                 bins=60, ax=ax, color=color, label=ETIQUETAS[clase], alpha=0.5)
+ax.set_title("Largo de las reseñas por clase (palabras, recortado en 300)")
+ax.set_xlabel("Palabras")
+ax.legend()
+guardar_fig("eda_largo_reseñas.png")
+print("Largo medio (palabras) por clase:")
+print(df.groupby("sentiment")["largo_palabras"].median().rename(index={0: "neg", 1: "pos"}))
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 5))
+for clase, ax, color in [(0, axes[0], "#C44E52"), (1, axes[1], "#55A868")]:
+    conteo = Counter(" ".join(df.loc[df["sentiment"] == clase, "clean_review"]).split())
+    top = pd.DataFrame(conteo.most_common(20), columns=["palabra", "frecuencia"])
+    sns.barplot(y="palabra", x="frecuencia", data=top, ax=ax, color=color)
+    ax.set_title(f"Top 20 palabras - reseñas {ETIQUETAS[clase].lower()}s")
+guardar_fig("eda_top_palabras.png")
+
+# ---------------------------------------------------------------------------
+# 3. Split train / test (mismo split para todas las representaciones)
+# ---------------------------------------------------------------------------
+seccion("3. División train / test")
+idx_train, idx_test = train_test_split(
+    df.index, test_size=0.2, random_state=SEMILLA, stratify=df["sentiment"])
+y_train = df.loc[idx_train, "sentiment"].values
+y_test = df.loc[idx_test, "sentiment"].values
+txt_train = df.loc[idx_train, "clean_review"]
+txt_test = df.loc[idx_test, "clean_review"]
+print(f"Train: {len(idx_train)}  |  Test: {len(idx_test)}")
+
+# Banco de oraciones adversariales: negación, inversión sintáctica y afijos negativos
+# sentimiento: 1 = positivo, 0 = negativo
+banco = pd.DataFrame([
+    ('The service was not good at all.', 0, 'negacion'),
+    ('I would not recommend this company to anyone.', 0, 'negacion'),
+    ('The delivery was not bad, it arrived on time.', 1, 'negacion'),
+    ("I wouldn't say this product is excellent.", 0, 'negacion'),
+    ('The staff were never rude to me.', 1, 'negacion'),
+    ('Nothing about this order was satisfying.', 0, 'negacion'),
+    ("I can't complain about the price, it was fair.", 1, 'negacion'),
+    ('No one ever answered my emails.', 0, 'negacion'),
+    ('It is not that the support team is unhelpful, they solved everything quickly.', 1, 'negacion'),
+    ("I didn't expect much, but they were great.", 1, 'negacion'),
+    ('Amazing is definitely not a word I would use for this service.', 0, 'inversion'),
+    ('Great, another week waiting for a refund.', 0, 'inversion'),
+    ('Terrible packaging, but the product itself is perfect and works great.', 1, 'inversion'),
+    ('They promised fast shipping, yet the parcel took a month.', 0, 'inversion'),
+    ('Hard to believe how good this turned out after all the bad reviews.', 1, 'inversion'),
+    ('Excellent website, shame the product broke after two days.', 0, 'inversion'),
+    ('The worst part was waiting for it, everything else was brilliant.', 1, 'inversion'),
+    ('Five stars for the design, zero stars for the customer service that ignored me.', 0, 'inversion'),
+    ('Not cheap, not fast, but honestly the best quality I have found.', 1, 'inversion'),
+    ('Love the idea, hate the execution.', 0, 'inversion'),
+    ('I am completely dissatisfied with my purchase.', 0, 'afijo'),
+    ('The whole purchase experience was completely unsatisfactory.', 0, 'afijo'),
+    ('The instructions were useless and the app is unusable.', 0, 'afijo'),
+    ('Their agents were unhelpful and impolite.', 0, 'afijo'),
+    ('The checkout process was effortless.', 1, 'afijo'),
+    ('The refund was hassle-free and the staff were very helpful.', 1, 'afijo'),
+    ('The product is unreliable and the support is irresponsible.', 0, 'afijo'),
+    ('An unbeatable price and a flawless delivery.', 1, 'afijo'),
+    ('I was unhappy with the quality and the misleading description.', 0, 'afijo'),
+    ('Their customer care is unmatched, truly faultless.', 1, 'afijo'),
+], columns=["texto", "sentimiento", "categoria"])
+banco["clean"] = banco["texto"].apply(preprocesar_texto)
+y_adv = banco["sentimiento"].values
+print(f"Banco adversarial: {len(banco)} oraciones "
+      f"({(y_adv == 1).sum()} positivas / {(y_adv == 0).sum()} negativas)")
+
+# ---------------------------------------------------------------------------
+# 4. Representaciones
+# ---------------------------------------------------------------------------
+seccion("4. Representación numérica del texto")
+vectorizadores = {
+    "BoW": CountVectorizer(min_df=2),
+    "TF-IDF unigrama": TfidfVectorizer(ngram_range=(1, 1), min_df=2, sublinear_tf=True),
+    "TF-IDF bigrama": TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True),
+}
+vocabularios = {}
+for nombre, vec in vectorizadores.items():
+    vec.fit(txt_train)
+    vocabularios[nombre] = len(vec.vocabulary_)
+    print(f"{nombre:18} vocabulario: {vocabularios[nombre]:,}")
+
+# Referencia: vocabulario de bigramas puros, sin filtro de frecuencia mínima
+vocabularios["Sólo bigramas (sin min_df)"] = len(
+    CountVectorizer(ngram_range=(2, 2)).fit(txt_train).vocabulary_)
+print(f"Sólo bigramas (sin min_df): {vocabularios['Sólo bigramas (sin min_df)']:,}")
+
+print("Cargando GloVe pre-entrenado (glove-wiki-gigaword-100)...")
+glove = cargar_glove(os.path.join(DIR_DATA, "glove"))
+vocabularios["Embeddings GloVe-100 (vocab. pre-entrenado)"] = len(glove.key_to_index)
+vocab_reseñas = set(vectorizadores["TF-IDF unigrama"].vocabulary_)
+vocabularios["Embeddings: palabras del corpus cubiertas por GloVe"] = len(
+    vocab_reseñas & set(glove.key_to_index))
+
+X_emb_train = glove.embeber(txt_train)
+X_emb_test = glove.embeber(txt_test)
+X_emb_adv = glove.embeber(banco["clean"])
+cobertura = np.mean([any(p in glove.key_to_index for p in t.split()) for t in txt_train])
+print(f"Embeddings: matriz {X_emb_train.shape}, reseñas con al menos 1 palabra en GloVe: {cobertura:.1%}")
+
+with open(os.path.join(DIR_RES, "vocabularios.json"), "w", encoding="utf-8") as f:
+    json.dump(vocabularios, f, indent=2, ensure_ascii=False)
+
+# ---------------------------------------------------------------------------
+# 5. Modelos + Grid Search
+# ---------------------------------------------------------------------------
+seccion("5. Entrenamiento y optimización (Grid Search, CV=3, F1 macro)")
+experimentos = {
+    "BoW": [
+        ("Naive Bayes", MultinomialNB(), {"alpha": [0.1, 0.5, 1.0]}),
+        ("Regresión Logística", LogisticRegression(max_iter=2000), {"C": [0.1, 1, 10]}),
+    ],
+    "TF-IDF unigrama": [
+        ("Naive Bayes", MultinomialNB(), {"alpha": [0.1, 0.5, 1.0]}),
+        ("Regresión Logística", LogisticRegression(max_iter=2000), {"C": [0.1, 1, 10]}),
+        ("Random Forest", RandomForestClassifier(n_jobs=-1, random_state=SEMILLA),
+         {"n_estimators": [100], "min_samples_leaf": [1, 3]}),
+    ],
+    "TF-IDF bigrama": [
+        ("Naive Bayes", MultinomialNB(), {"alpha": [0.1, 0.5, 1.0]}),
+        ("Regresión Logística", LogisticRegression(max_iter=2000), {"C": [0.1, 1, 10]}),
+    ],
+    "Embeddings GloVe": [
+        ("Regresión Logística", LogisticRegression(max_iter=2000), {"C": [0.1, 1, 10]}),
+        ("MLP", MLPClassifier(early_stopping=True, max_iter=200, random_state=SEMILLA),
+         {"hidden_layer_sizes": [(64,), (128, 64)], "alpha": [1e-4, 1e-3]}),
+    ],
+}
+
+filas_test, filas_adv = [], []
+mejores = {}  # representación -> (nombre_modelo, estimador, f1)
+predicciones_adv = {}
+
+for rep, lista in experimentos.items():
+    if rep == "Embeddings GloVe":
+        X_tr, X_te, X_ad = X_emb_train, X_emb_test, X_emb_adv
+    else:
+        vec = vectorizadores[rep]
+        X_tr, X_te, X_ad = vec.transform(txt_train), vec.transform(txt_test), vec.transform(banco["clean"])
+
+    for nombre_modelo, modelo, grilla in lista:
+        t0 = time.time()
+        gs = GridSearchCV(modelo, grilla, cv=3, scoring="f1_macro", n_jobs=-1)
+        gs.fit(X_tr, y_train)
+        m = metricas(y_test, gs.predict(X_te))
+        m_adv = metricas(y_adv, gs.predict(X_ad))
+        print(f"[{rep} | {nombre_modelo}] mejores params={gs.best_params_} "
+              f"test F1={m['f1_macro']:.4f} acc={m['accuracy']:.4f} | "
+              f"adversarial acc={m_adv['accuracy']:.4f}  ({time.time() - t0:.0f}s)", flush=True)
+        filas_test.append({"representacion": rep, "modelo": nombre_modelo,
+                           "mejores_parametros": json.dumps(gs.best_params_),
+                           "cv_f1_macro": gs.best_score_, **m})
+        if rep not in mejores or m["f1_macro"] > mejores[rep][2]:
+            mejores[rep] = (nombre_modelo, gs.best_estimator_, m["f1_macro"])
+
+# ---------------------------------------------------------------------------
+# 6. Hugging Face
+# ---------------------------------------------------------------------------
+seccion("6. Pipeline pre-entrenado de Hugging Face")
+from transformers import pipeline as hf_pipeline  # noqa: E402
+
+clasificador_hf = hf_pipeline("sentiment-analysis", model=MODELO_HF, truncation=True)
+
+
+def predecir_hf(textos):
+    salida = clasificador_hf(list(textos), batch_size=32)
+    return np.array([1 if r["label"] == "POSITIVE" else 0 for r in salida]), salida
+
+
+rng = np.random.RandomState(SEMILLA)
+idx_muestra = rng.choice(np.arange(len(idx_test)), size=min(MUESTRA_HF_TEST, len(idx_test)), replace=False)
+textos_muestra = df.loc[idx_test, "review"].values[idx_muestra]
+t0 = time.time()
+pred_hf_test, _ = predecir_hf(textos_muestra)
+m_hf = metricas(y_test[idx_muestra], pred_hf_test)
+print(f"HF sobre {len(idx_muestra)} reseñas de test: F1={m_hf['f1_macro']:.4f} "
+      f"acc={m_hf['accuracy']:.4f} ({time.time() - t0:.0f}s)")
+filas_test.append({"representacion": "Hugging Face (texto crudo)", "modelo": "DistilBERT SST-2",
+                   "mejores_parametros": "pre-entrenado, sin ajuste",
+                   "cv_f1_macro": np.nan, **m_hf})
+
+# Para comparar justo: los modelos clásicos ganadores sobre la MISMA muestra
+for rep, (nombre_modelo, est, _) in mejores.items():
+    if rep == "Embeddings GloVe":
+        X_m = X_emb_test[idx_muestra]
+    else:
+        X_m = vectorizadores[rep].transform(txt_test.values[idx_muestra])
+    m_m = metricas(y_test[idx_muestra], est.predict(X_m))
+    print(f"   misma muestra -> {rep} ({nombre_modelo}): F1={m_m['f1_macro']:.4f}")
+
+# ---------------------------------------------------------------------------
+# 7. Banco adversarial: mejor modelo de cada representación + HF
+# ---------------------------------------------------------------------------
+seccion("7. Evaluación sobre el banco adversarial")
+for rep, (nombre_modelo, est, _) in mejores.items():
+    X_ad = X_emb_adv if rep == "Embeddings GloVe" else vectorizadores[rep].transform(banco["clean"])
+    predicciones_adv[f"{rep}\n({nombre_modelo})"] = est.predict(X_ad)
+
+pred_hf_adv, salida_hf_adv = predecir_hf(banco["texto"])
+predicciones_adv["Hugging Face\n(DistilBERT)"] = pred_hf_adv
+banco["hf_confianza"] = [r["score"] for r in salida_hf_adv]
+
+for enfoque, pred in predicciones_adv.items():
+    m = metricas(y_adv, pred)
+    fila = {"enfoque": enfoque.replace("\n", " "), **m}
+    for cat in banco["categoria"].unique():
+        mask = (banco["categoria"] == cat).values
+        fila[f"acc_{cat}"] = accuracy_score(y_adv[mask], pred[mask])
+    filas_adv.append(fila)
+    banco["pred_" + enfoque.split("\n")[0]] = pred
+
+df_adv = pd.DataFrame(filas_adv)
+print(df_adv.drop(columns="matriz_confusion").round(3).to_string(index=False))
+
+fig, axes = plt.subplots(1, len(predicciones_adv), figsize=(4 * len(predicciones_adv), 4))
+for ax, (enfoque, pred) in zip(axes, predicciones_adv.items()):
+    cm = confusion_matrix(y_adv, pred, labels=[0, 1])
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False, ax=ax,
+                xticklabels=ETIQUETAS, yticklabels=ETIQUETAS)
+    ax.set_title(f"{enfoque}\nacc={accuracy_score(y_adv, pred):.2f}", fontsize=10)
+    ax.set_xlabel("Predicho")
+    ax.set_ylabel("Real")
+guardar_fig("adversarial_matrices_confusion.png")
+
+cats = [c for c in df_adv.columns if c.startswith("acc_")]
+tabla_cat = df_adv.set_index("enfoque")[cats].rename(columns=lambda c: c.replace("acc_", ""))
+fig, ax = plt.subplots(figsize=(9, 4.5))
+tabla_cat.T.plot.bar(ax=ax, rot=0)
+ax.set_ylim(0, 1.05)
+ax.set_ylabel("Accuracy")
+ax.set_title("Banco adversarial: accuracy por tipo de trampa")
+ax.legend(fontsize=8, loc="upper left", bbox_to_anchor=(1, 1))
+guardar_fig("adversarial_por_categoria.png")
+
+# ---------------------------------------------------------------------------
+# 8. Comparativa general, palabras relevantes y guardado
+# ---------------------------------------------------------------------------
+seccion("8. Comparativa y guardado")
+df_test = pd.DataFrame(filas_test)
+print(df_test.drop(columns="matriz_confusion").round(4).to_string(index=False))
+
+fig, ax = plt.subplots(figsize=(10, 5))
+etiquetas = df_test["representacion"] + " | " + df_test["modelo"]
+ax.barh(etiquetas, df_test["f1_macro"], color="#4C72B0")
+ax.set_xlim(max(0, df_test["f1_macro"].min() - 0.05), 1)
+ax.set_xlabel("F1 macro (test)")
+ax.set_title("Comparativa de modelos sobre el test set")
+for i, v in enumerate(df_test["f1_macro"]):
+    ax.text(v + 0.002, i, f"{v:.3f}", va="center", fontsize=8)
+guardar_fig("comparativa_f1_test.png")
+
+# Palabras/ngramas más influyentes en la regresión logística con TF-IDF bigrama
+vec_bi = vectorizadores["TF-IDF bigrama"]
+gs_lr = GridSearchCV(LogisticRegression(max_iter=2000), {"C": [0.1, 1, 10]}, cv=3,
+                     scoring="f1_macro", n_jobs=-1).fit(vec_bi.transform(txt_train), y_train)
+coefs = gs_lr.best_estimator_.coef_[0]
+nombres = np.array(vec_bi.get_feature_names_out())
+orden = np.argsort(coefs)
+top = pd.DataFrame({"termino": np.r_[nombres[orden[:15]], nombres[orden[-15:]]],
+                    "peso": np.r_[coefs[orden[:15]], coefs[orden[-15:]]]})
+fig, ax = plt.subplots(figsize=(7, 8))
+ax.barh(top["termino"], top["peso"], color=["#C44E52"] * 15 + ["#55A868"] * 15)
+ax.set_title("Términos más influyentes (LogReg + TF-IDF bigrama)")
+ax.set_xlabel("Coeficiente (negativo ← → positivo)")
+guardar_fig("palabras_relevantes.png")
+
+# Mejor modelo clásico global (por F1 en test) -> se guarda como Pipeline para la app
+rep_ganadora = max(mejores, key=lambda r: mejores[r][2] if r != "Embeddings GloVe" else -1)
+nombre_ganador, est_ganador, f1_ganador = mejores[rep_ganadora]
+pipe = Pipeline([("vectorizador", vectorizadores[rep_ganadora]), ("modelo", est_ganador)])
+joblib.dump(pipe, os.path.join(DIR_MOD, "modelo_clasico.joblib"), compress=3)
+print(f"Modelo clásico guardado: {rep_ganadora} + {nombre_ganador} (F1 test={f1_ganador:.4f})")
+
+df_test.to_csv(os.path.join(DIR_RES, "metricas_test.csv"), index=False)
+df_adv.to_csv(os.path.join(DIR_RES, "metricas_adversarial.csv"), index=False)
+banco.to_csv(os.path.join(DIR_RES, "predicciones_adversarial.csv"), index=False)
+with open(os.path.join(DIR_RES, "resumen.json"), "w", encoding="utf-8") as f:
+    json.dump({
+        "n_reseñas": int(len(df)), "n_train": int(len(idx_train)), "n_test": int(len(idx_test)),
+        "balance": df["sentiment"].value_counts().to_dict(),
+        "vocabularios": vocabularios,
+        "modelo_clasico_guardado": f"{rep_ganadora} + {nombre_ganador}",
+        "muestra_hf_test": int(len(idx_muestra)),
+    }, f, indent=2, ensure_ascii=False, default=int)
+print("Listo. Resultados en resultados/ y figuras en figuras/")

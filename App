@@ -1,0 +1,148 @@
+"""App web de inferencia - Análisis de sentimiento para Strata.
+
+Ejecutar:  streamlit run App  (antes correr "Proyecto taller" para generar el modelo)
+"""
+import os
+import re
+
+import joblib
+import pandas as pd
+import streamlit as st
+
+import nltk
+from nltk.corpus import stopwords
+from nltk.stem import WordNetLemmatizer
+
+RAIZ = os.path.dirname(os.path.abspath(__file__))
+
+
+# ---------------------------------------------------------------------------
+# Preprocesamiento (idéntico al de "Proyecto taller")
+# ---------------------------------------------------------------------------
+for recurso in ("stopwords", "wordnet", "omw-1.4"):
+    nltk.download(recurso, quiet=True)
+
+# Palabras que NLTK considera stopwords pero que cargan sentimiento / negación
+PALABRAS_A_CONSERVAR = {
+    "no", "not", "nor", "never", "nothing", "nobody", "none", "neither",
+    "but", "against", "very", "too", "only", "few", "more", "most",
+}
+
+STOPWORDS = set(stopwords.words("english")) - PALABRAS_A_CONSERVAR
+
+# Contracciones irregulares primero, después la regla general "n't" -> " not"
+CONTRACCIONES = [
+    (r"\bwon'?t\b", "will not"),
+    (r"\bcan'?t\b", "can not"),
+    (r"\bshan'?t\b", "shall not"),
+    (r"\bain'?t\b", "is not"),
+    (r"n't\b", " not"),
+    (r"'re\b", " are"),
+    (r"'ve\b", " have"),
+    (r"'ll\b", " will"),
+    (r"'d\b", " would"),
+    (r"'m\b", " am"),
+]
+
+_lematizador = WordNetLemmatizer()
+
+
+def expandir_contracciones(texto: str) -> str:
+    texto = texto.replace("’", "'").replace("`", "'")
+    for patron, reemplazo in CONTRACCIONES:
+        texto = re.sub(patron, reemplazo, texto)
+    return texto
+
+
+def preprocesar_texto(texto) -> str:
+    """minúsculas -> contracciones -> sólo letras -> tokens -> stopwords -> lemas"""
+    if not isinstance(texto, str):
+        return ""
+    texto = expandir_contracciones(texto.lower())
+    texto = re.sub(r"[^a-z\s]", " ", texto)
+    tokens = texto.split()
+    tokens = [_lematizador.lemmatize(t) for t in tokens if t not in STOPWORDS and len(t) > 1]
+    return " ".join(tokens)
+
+
+MODELO_HF = "distilbert-base-uncased-finetuned-sst-2-english"
+RUTA_CLASICO = os.path.join(RAIZ, "modelos", "modelo_clasico.joblib")
+
+st.set_page_config(page_title="Strata · Sentiment Analysis", page_icon="💬", layout="centered")
+
+
+@st.cache_resource(show_spinner="Cargando modelo Transformer...")
+def cargar_hf():
+    from transformers import pipeline
+    return pipeline("sentiment-analysis", model=MODELO_HF, truncation=True)
+
+
+@st.cache_resource(show_spinner="Cargando modelo clásico...")
+def cargar_clasico():
+    return joblib.load(RUTA_CLASICO) if os.path.exists(RUTA_CLASICO) else None
+
+
+def predecir(textos, motor):
+    """Devuelve una lista de (etiqueta 0/1, probabilidad de la clase predicha)."""
+    if motor == "hf":
+        return [(int(r["label"] == "POSITIVE"), r["score"]) for r in cargar_hf()(textos)]
+    probas = cargar_clasico().predict_proba([preprocesar_texto(t) for t in textos])
+    return [(int(p[1] >= 0.5), max(p)) for p in probas]
+
+
+st.title("💬 Clasificador de reseñas")
+st.caption("Proyecto integrador Taller II · Cliente: Strata · Reseñas en inglés (Trustpilot)")
+
+opciones = {}
+if cargar_clasico() is not None:
+    opciones["TF-IDF bigrama + Regresión Logística (modelo elegido)"] = "clasico"
+else:
+    st.sidebar.warning("No se encontró modelos/modelo_clasico.joblib: corré primero pipeline_sentimiento.py")
+opciones["DistilBERT de Hugging Face (alternativa)"] = "hf"
+motor = opciones[st.sidebar.radio("Modelo", list(opciones))]
+st.sidebar.markdown(
+    "**Modelo elegido:** F1 macro 0.919 en el test de Trustpilot y 80% de aciertos en el banco "
+    "adversarial. Liviano (≈6 MB) y responde en milisegundos.  \n\n"
+    "**DistilBERT** acierta un poco más en frases trampa (83%), pero rinde peor sobre reseñas "
+    "reales (F1 0.855) y es mucho más pesado."
+)
+
+tab_uno, tab_lote = st.tabs(["Una reseña", "Lote (CSV)"])
+
+with tab_uno:
+    ejemplos = ["", "The delivery was not bad, it arrived on time.",
+                "Amazing is definitely not a word I would use for this service.",
+                "I am completely dissatisfied with my purchase."]
+    ejemplo = st.selectbox("Probá con una frase trampa (opcional)", ejemplos)
+    texto = st.text_area("Escribí una reseña en inglés:", value=ejemplo, height=120)
+
+    if st.button("Analizar sentimiento", type="primary"):
+        if not texto.strip():
+            st.warning("Escribí una reseña antes de analizar.")
+        else:
+            etiqueta, confianza = predecir([texto], motor)[0]
+            if etiqueta == 1:
+                st.success(f"**POSITIVO** · confianza {confianza:.1%}")
+            else:
+                st.error(f"**NEGATIVO** · confianza {confianza:.1%}")
+            st.progress(float(confianza))
+            if motor == "clasico":
+                st.caption(f"Texto que ve el modelo después del preprocesamiento: `{preprocesar_texto(texto)}`")
+
+with tab_lote:
+    st.write("Subí un CSV con una columna `review` para clasificar muchas reseñas a la vez.")
+    archivo = st.file_uploader("CSV", type="csv")
+    if archivo is not None:
+        df = pd.read_csv(archivo)
+        if "review" not in df.columns:
+            st.error("El CSV tiene que tener una columna llamada `review`.")
+        else:
+            textos = df["review"].fillna("").astype(str).tolist()
+            with st.spinner(f"Clasificando {len(textos)} reseñas..."):
+                res = predecir(textos, motor)
+            df["sentimiento"] = ["Positivo" if e == 1 else "Negativo" for e, _ in res]
+            df["confianza"] = [round(c, 4) for _, c in res]
+            st.bar_chart(df["sentimiento"].value_counts())
+            st.dataframe(df, use_container_width=True)
+            st.download_button("Descargar resultados", df.to_csv(index=False).encode("utf-8"),
+                               "reseñas_clasificadas.csv", "text/csv")
